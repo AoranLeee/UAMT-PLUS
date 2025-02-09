@@ -28,7 +28,7 @@ parser = argparse.ArgumentParser()
 #训练数据路径
 parser.add_argument('--root_path', type=str, default='../data/2018LA_Seg_Training Set/', help='Name of Experiment')
 parser.add_argument('--exp', type=str,  default='UAMT', help='model_name')#模型保存路径
-parser.add_argument('--max_iterations', type=int,  default=10000, help='maximum epoch number to train')#最大迭代次数
+parser.add_argument('--max_iterations', type=int,  default=6000, help='maximum epoch number to train')#最大迭代次数
 parser.add_argument('--batch_size', type=int, default=4, help='batch_size per gpu')#训练batch大小
 parser.add_argument('--labeled_bs', type=int, default=2, help='labeled_batch_size per gpu')#标记数据训练batch大小
 parser.add_argument('--base_lr', type=float,  default=0.01, help='learning rate')#学习率
@@ -119,7 +119,7 @@ if __name__ == "__main__":
         ema_aux_model.load_state_dict(checkpoint['ema_aux_model_state_dict'])
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         iter_num = checkpoint['iteration']
-        print('加载 epoch {} 成功！'.format(iter_num))
+        print('加载 iteration {} 成功！'.format(iter_num))
     else:
         start_epoch = 0
         print('无保存模型，将从头开始训练！')
@@ -212,9 +212,10 @@ if __name__ == "__main__":
             loss_seg_dice = losses.dice_loss(outputs_soft[:labeled_bs, 1, :, :, :], label_batch[:labeled_bs] == 1)
 
             consistency_weight = get_current_consistency_weight(iter_num//150) #λ
-            consistency_dist = consistency_criterion(outputs, ema_avg_output) #(batch, 2, 112,112,80)
+            ce_mask, consistency_dist = consistency_criterion(outputs, ema_avg_output) #(batch, 2, 112,112,80)
             threshold = (0.75+0.25*ramps.sigmoid_rampup(iter_num, max_iterations))*np.log(2)
-            mask = (uncertainty<threshold).float()
+            uncertainty_mask = (uncertainty<threshold)  
+            mask = torch.logical_and(ce_mask, uncertainty_mask).float()
             consistency_dist = torch.sum(mask*consistency_dist)/(2*torch.sum(mask)+1e-16)
             consistency_loss = consistency_weight * consistency_dist
             loss = 0.5*(loss_seg+loss_seg_dice) + consistency_loss
@@ -222,8 +223,10 @@ if __name__ == "__main__":
             optimizer.zero_grad() #梯度清零
             loss.backward() #计算梯度
             optimizer.step() #更新参数
-            update_ema_variables(model, ema_model, args.ema_decay, iter_num)
-            update_ema_variables(model, ema_aux_model, args.ema_decay, iter_num)
+            if(epoch_num % 2==0):
+                update_ema_variables(model, ema_model, args.ema_decay, iter_num)
+            else: 
+                update_ema_variables(model, ema_aux_model, args.ema_decay, iter_num)
 
             iter_num = iter_num + 1
             #记录标量值到 TensorBoard
@@ -261,10 +264,25 @@ if __name__ == "__main__":
                 grid_image = make_grid(image, 5, normalize=True)
                 writer.add_image('train/uncertainty', grid_image, iter_num)
 
-                mask2 = (uncertainty > threshold).float()
-                image = mask2[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                #mask2 = (uncertainty > threshold).float()
+                mask2=torch.logical_not(mask.bool()).float()
+                #print(f"mask2 shape: {mask2.shape}")
+                image = mask2[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)#[4,1,112,112,80]
                 grid_image = make_grid(image, 5, normalize=True)
                 writer.add_image('train/mask', grid_image, iter_num)
+
+                mask4=torch.logical_not(uncertainty_mask).float()
+                #print(f"uncertainty_mask shape: {uncertainty_mask.shape}")
+                image = mask4[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                grid_image = make_grid(image, 5, normalize=True)
+                writer.add_image('train/uncertainty_mask', grid_image, iter_num)
+
+                mask3=torch.logical_not(ce_mask).float()
+                #print(f"ce_mask shape: {ce_mask.shape}")
+                image = mask3[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                grid_image = make_grid(image, 5, normalize=True)
+                writer.add_image('train/ce_mask', grid_image, iter_num)
+
                 #####
                 image = volume_batch[-1, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
                 grid_image = make_grid(image, 5, normalize=True)

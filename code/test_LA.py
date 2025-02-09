@@ -55,7 +55,7 @@ def test_calculate_metric_one(epoch_num):
 
 
 if __name__ == '__main__':
-    metric1 = test_calculate_metric(7000)
-    metric2 = test_calculate_metric_one(7000)
+    metric1 = test_calculate_metric(5000)
+    metric2 = test_calculate_metric_one(5000)
     print("metric1: ",metric1,"\n metric2:",metric2)
     #print(metric2)
