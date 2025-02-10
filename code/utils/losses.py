@@ -53,7 +53,7 @@ def entropy_loss_map(p, C=2):
     ent = -1*torch.sum(p * torch.log(p + 1e-6), dim=1, keepdim=True)/torch.tensor(np.log(C)).cuda()
     return ent
 
-def softmax_mse_loss(input_logits, target_logits):
+def softmax_mse_loss(input_logits, target_logits,threshold=0.6):
     """Takes softmax on both sides and returns MSE loss
 
     Note:
@@ -93,9 +93,9 @@ def softmax_ce_loss(input_logits, target_logits, threshold=0.6):
     ce_loss = F.cross_entropy(input_logits, torch.argmax(target_softmax, dim=1), reduction="none")
     ce_loss = (ce_loss * weight).unsqueeze(1)#[batch,1,112,112,80]
 
-    return mask,ce_loss
+    return weight,mask,ce_loss
 
-def softmax_kl_loss(input_logits, target_logits):
+def softmax_kl_loss(input_logits, target_logits,threshold=0.6):
     """Takes softmax on both sides and returns KL divergence
 
     Note:

@@ -20,7 +20,7 @@ from torchvision.utils import make_grid
 from networks.vnet import VNet
 from dataloaders import utils
 from utils import ramps, losses
-from dataloaders.la_heart import LAHeart, RandomCrop, CenterCrop, RandomRotFlip, ToTensor, TwoStreamBatchSampler
+from dataloaders.la_heart import LAHeart, RandomCrop, CenterCrop, RandomRotFlip, ToTensor, TwoStreamBatchSampler,ColorJitter3D,GaussianBlur3D
 
 #修改想法：1）将MSE一致性损失函数更换为conf-CE一致性损失函数，2）不确定度评估使用EMA方式 3)增加辅助教师
 
@@ -28,7 +28,7 @@ parser = argparse.ArgumentParser()
 #训练数据路径
 parser.add_argument('--root_path', type=str, default='../data/2018LA_Seg_Training Set/', help='Name of Experiment')
 parser.add_argument('--exp', type=str,  default='UAMT', help='model_name')#模型保存路径
-parser.add_argument('--max_iterations', type=int,  default=6000, help='maximum epoch number to train')#最大迭代次数
+parser.add_argument('--max_iterations', type=int,  default=8000, help='maximum epoch number to train')#最大迭代次数
 parser.add_argument('--batch_size', type=int, default=4, help='batch_size per gpu')#训练batch大小
 parser.add_argument('--labeled_bs', type=int, default=2, help='labeled_batch_size per gpu')#标记数据训练batch大小
 parser.add_argument('--base_lr', type=float,  default=0.01, help='learning rate')#学习率
@@ -124,13 +124,22 @@ if __name__ == "__main__":
         start_epoch = 0
         print('无保存模型，将从头开始训练！')
 
+    kernel_size = int(random.random() * 4.95)
+    kernel_size = kernel_size + 1 if kernel_size % 2 == 0 else kernel_size
+
+    #数据集的gittem传回去weak_aug, strong_aug
     db_train = LAHeart(base_dir=train_data_path,
                        split='train',
                        transform = transforms.Compose([
                           RandomRotFlip(), #随机翻转
                           RandomCrop(patch_size),#随机裁剪成112*112*80
                           ToTensor(),#转化为tensor
-                          ]))
+                          ]),
+                        strong_transform = transforms.Compose([
+                          ColorJitter3D(brightness=0.5, contrast=0.5),  # 3D 颜色抖动
+                          GaussianBlur3D(kernel_size, sigma=(0.1, 2.0))  # 3D 高斯模糊
+                        ])
+                        )
     db_test = LAHeart(base_dir=train_data_path,
                        split='test',
                        transform = transforms.Compose([
@@ -170,20 +179,30 @@ if __name__ == "__main__":
         for i_batch, sampled_batch in enumerate(trainloader):
             time2 = time.time()
             # print('fetch data cost {}'.format(time2-time1))
-            volume_batch, label_batch = sampled_batch['image'], sampled_batch['label']
-            volume_batch, label_batch = volume_batch.cuda(), label_batch.cuda()
+            #volume_batch, label_batch = sampled_batch['image'], sampled_batch['label']
+            #volume_batch, label_batch = volume_batch.cuda(), label_batch.cuda()
 
-            noise = torch.clamp(torch.randn_like(volume_batch) * 0.1, -0.2, 0.2)#生成高斯噪声
-            ema_inputs = volume_batch + noise
-            outputs = model(volume_batch) #学生模型输出
+            weak_images = sampled_batch['weak_image']  # 弱增强的图像
+            weak_labels = sampled_batch['weak_label']  # 弱增强的标签
+            strong_images = sampled_batch['strong_image']  # 强增强的图像
+            #strong_labels = sampled_batch['strong_label']  # 强增强的标签
 
-            noise1 = torch.clamp(torch.randn_like(volume_batch) * 0.1, -0.2, 0.2)#生成高斯噪声
-            noise2 = torch.clamp(torch.randn_like(volume_batch) * 0.1, -0.2, 0.2)#生成高斯噪声
+            weak_images,weak_labels= weak_images.cuda(), weak_labels.cuda()
+            strong_images= strong_images.cuda()
 
+            noise = torch.clamp(torch.randn_like(strong_images) * 0.1, -0.2, 0.2)#生成高斯噪声
+            outputs = model(strong_images + noise) #学生模型输出
+
+            noise1 = torch.clamp(torch.randn_like(weak_images) * 0.1, -0.2, 0.2)#生成高斯噪声
+            noise2 = torch.clamp(torch.randn_like(weak_images) * 0.1, -0.2, 0.2)#生成高斯噪声
             with torch.no_grad():
-                ema_output = ema_model(volume_batch + noise1) #教师模型输出
-                ema_aux_output = ema_aux_model(volume_batch + noise2)
-                
+                ema_output = ema_model(weak_images + noise1) #教师模型输出
+                ema_aux_output = ema_aux_model(weak_images + noise2)
+            
+            # input_l, target_l, input_ul_str, predict_target_ul = self.cut_mix(input_l, target_l,
+            # input_ul_str,predict_target_ul)
+            # 添加一个zoom in/out
+
             # 计算 ema_output 和 ema_aux_output 的均值
             ema_avg_output = (ema_output + ema_aux_output) / 2.0
 
@@ -201,20 +220,22 @@ if __name__ == "__main__":
             # preds = torch.mean(preds, dim=0)  #(batch, 2, 112,112,80)
             # uncertainty = -1.0*torch.sum(preds*torch.log(preds + 1e-6), dim=1, keepdim=True) #(batch, 1, 112,112,80)
 
-            preds = torch.zeros([volume_batch.shape[0], 2, 112, 112, 80]).cuda()
+            preds = torch.zeros([weak_images.shape[0], 2, 112, 112, 80]).cuda()
             preds = ema_avg_output
             preds = F.softmax(preds, dim=1)
             uncertainty = -1.0*torch.sum(preds*torch.log(preds + 1e-6), dim=1, keepdim=True) #(batch, 1, 112,112,80)
 
             ## calculate the loss
-            loss_seg = F.cross_entropy(outputs[:labeled_bs], label_batch[:labeled_bs])
+            loss_seg = F.cross_entropy(outputs[:labeled_bs], weak_labels[:labeled_bs])
             outputs_soft = F.softmax(outputs, dim=1)
-            loss_seg_dice = losses.dice_loss(outputs_soft[:labeled_bs, 1, :, :, :], label_batch[:labeled_bs] == 1)
+            loss_seg_dice = losses.dice_loss(outputs_soft[:labeled_bs, 1, :, :, :], weak_labels[:labeled_bs] == 1)
 
+            #其实完全是双掩码，那么就不一定非得是交叉熵函数了吧？
             consistency_weight = get_current_consistency_weight(iter_num//150) #λ
-            ce_mask, consistency_dist = consistency_criterion(outputs, ema_avg_output) #(batch, 2, 112,112,80)
+            ce_threshold = (0.75+0.25*ramps.sigmoid_rampdown(iter_num, max_iterations))*np.log(2)
+            ce_weight,ce_mask, consistency_dist = consistency_criterion(outputs, ema_avg_output,ce_threshold) #(batch, 2, 112,112,80)
             threshold = (0.75+0.25*ramps.sigmoid_rampup(iter_num, max_iterations))*np.log(2)
-            uncertainty_mask = (uncertainty<threshold)  
+            uncertainty_mask = (uncertainty<threshold)
             mask = torch.logical_and(ce_mask, uncertainty_mask).float()
             consistency_dist = torch.sum(mask*consistency_dist)/(2*torch.sum(mask)+1e-16)
             consistency_loss = consistency_weight * consistency_dist
@@ -233,8 +254,10 @@ if __name__ == "__main__":
             writer.add_scalar('uncertainty/mean', uncertainty[0,0].mean(), iter_num)
             writer.add_scalar('uncertainty/max', uncertainty[0,0].max(), iter_num)
             writer.add_scalar('uncertainty/min', uncertainty[0,0].min(), iter_num)
+            writer.add_scalar('uncertainty/ce_weight_mean', ce_weight[0].mean(), iter_num)
             writer.add_scalar('uncertainty/mask_per', torch.sum(mask)/mask.numel(), iter_num)
             writer.add_scalar('uncertainty/threshold', threshold, iter_num)
+            writer.add_scalar('uncertainty/ce_threshold', ce_threshold, iter_num)
             writer.add_scalar('lr', lr_, iter_num)
             writer.add_scalar('loss/loss', loss, iter_num)
             writer.add_scalar('loss/loss_seg', loss_seg, iter_num)
@@ -246,9 +269,13 @@ if __name__ == "__main__":
             logging.info('iteration %d : loss : %f cons_dist: %f, loss_weight: %f' %
                          (iter_num, loss.item(), consistency_dist.item(), consistency_weight))
             if iter_num % 50 == 0:
-                image = volume_batch[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                image = weak_images[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
                 grid_image = make_grid(image, 5, normalize=True)
-                writer.add_image('train/Image', grid_image, iter_num)
+                writer.add_image('train/weak_Image', grid_image, iter_num)
+
+                image = strong_images[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                grid_image = make_grid(image, 5, normalize=True)
+                writer.add_image('train/strong_Image', grid_image, iter_num)
 
                 # image = outputs_soft[0, 3:4, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
                 image = torch.max(outputs_soft[0, :, :, :, 20:61:10], 0)[1].permute(2, 0, 1).data.cpu().numpy()
@@ -256,7 +283,7 @@ if __name__ == "__main__":
                 grid_image = make_grid(image, 5, normalize=False)
                 writer.add_image('train/Predicted_label', grid_image, iter_num)
 
-                image = label_batch[0, :, :, 20:61:10].permute(2, 0, 1)
+                image = weak_labels[0, :, :, 20:61:10].permute(2, 0, 1)
                 grid_image = make_grid(utils.decode_seg_map_sequence(image.data.cpu().numpy()), 5, normalize=False)
                 writer.add_image('train/Groundtruth_label', grid_image, iter_num)
 
@@ -284,7 +311,7 @@ if __name__ == "__main__":
                 writer.add_image('train/ce_mask', grid_image, iter_num)
 
                 #####
-                image = volume_batch[-1, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                image = weak_images[-1, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
                 grid_image = make_grid(image, 5, normalize=True)
                 writer.add_image('unlabel/Image', grid_image, iter_num)
 
@@ -294,13 +321,13 @@ if __name__ == "__main__":
                 grid_image = make_grid(image, 5, normalize=False)
                 writer.add_image('unlabel/Predicted_label', grid_image, iter_num)
 
-                image = label_batch[-1, :, :, 20:61:10].permute(2, 0, 1)
+                image = weak_labels[-1, :, :, 20:61:10].permute(2, 0, 1)
                 grid_image = make_grid(utils.decode_seg_map_sequence(image.data.cpu().numpy()), 5, normalize=False)
                 writer.add_image('unlabel/Groundtruth_label', grid_image, iter_num)
 
             ## change lr
-            if iter_num % 2500 == 0:
-                lr_ = base_lr * 0.1 ** (iter_num // 2500)
+            if iter_num % 3500 == 0:
+                lr_ = base_lr * 0.1 ** (iter_num // 3500)
                 for param_group in optimizer.param_groups:
                     param_group['lr'] = lr_
             #每1000次保存一次模型
