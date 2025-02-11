@@ -81,14 +81,8 @@ def softmax_ce_loss(input_logits, target_logits, threshold=0.6):
     input_softmax = F.softmax(input_logits, dim=1)
     target_softmax = F.softmax(target_logits, dim=1)#(batch, 2, 112,112,80)
 
-    #得到target_softmax独热码表示
-    #_,indices = torch.max(target_softmax, dim=1)
-    #target_one_hot = torch.zeros_like(target_softmax)
-    #target_one_hot.scatter_(1, indices.unsqueeze(1), 1)
-
-    #ce_loss = F.cross_entropy(input_softmax, target_one_hot, reduction='none')
-    weight = target_softmax.max(1)[0]
-    mask = (weight >= threshold).unsqueeze(1)  # 在第 1 维增加一个维度 #[batch,1,112,112,80]
+    weight = target_softmax.max(1)[0] #计算每个样本的最大概率值，[batch,112,112,80]
+    mask = (weight >= threshold).unsqueeze(1)  # 在第 1 维增加一个维度 [batch,1,112,112,80]
 
     ce_loss = F.cross_entropy(input_logits, torch.argmax(target_softmax, dim=1), reduction="none")
     ce_loss = (ce_loss * weight).unsqueeze(1)#[batch,1,112,112,80]

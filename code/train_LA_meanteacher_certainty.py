@@ -232,7 +232,7 @@ if __name__ == "__main__":
 
             #其实完全是双掩码，那么就不一定非得是交叉熵函数了吧？
             consistency_weight = get_current_consistency_weight(iter_num//150) #λ
-            ce_threshold = (0.75+0.25*ramps.sigmoid_rampdown(iter_num, max_iterations))*np.log(2)
+            ce_threshold = (0.72+0.28*ramps.sigmoid_rampdown(iter_num, max_iterations))*np.log(2)
             ce_weight,ce_mask, consistency_dist = consistency_criterion(outputs, ema_avg_output,ce_threshold) #(batch, 2, 112,112,80)
             threshold = (0.75+0.25*ramps.sigmoid_rampup(iter_num, max_iterations))*np.log(2)
             uncertainty_mask = (uncertainty<threshold)
