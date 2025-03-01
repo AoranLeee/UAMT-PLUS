@@ -28,7 +28,7 @@ parser = argparse.ArgumentParser()
 #训练数据路径
 parser.add_argument('--root_path', type=str, default='../data/2018LA_Seg_Training Set/', help='Name of Experiment')
 parser.add_argument('--exp', type=str,  default='UAMT', help='model_name')#模型保存路径
-parser.add_argument('--max_iterations', type=int,  default=8000, help='maximum epoch number to train')#最大迭代次数
+parser.add_argument('--max_iterations', type=int,  default=5, help='maximum epoch number to train')#最大迭代次数
 parser.add_argument('--batch_size', type=int, default=4, help='batch_size per gpu')#训练batch大小
 parser.add_argument('--labeled_bs', type=int, default=2, help='labeled_batch_size per gpu')#标记数据训练batch大小
 parser.add_argument('--base_lr', type=float,  default=0.01, help='learning rate')#学习率
@@ -88,7 +88,7 @@ if __name__ == "__main__":
     if os.path.exists(snapshot_path + '/code'):
         shutil.rmtree(snapshot_path + '/code') #删除原来的代码文件
     # 将当前目录下的文件和文件夹（除了 .git 和 __pycache__）复制到指定路径的 code 文件夹中。
-    shutil.copytree('.', snapshot_path + '/code', shutil.ignore_patterns(['.git','__pycache__']))
+    shutil.copytree('.', snapshot_path + '/code', ignore=shutil.ignore_patterns('.git','__pycache__'))
 
     # set up logger
     logging.basicConfig(filename=snapshot_path+"/log.txt", level=logging.INFO,
@@ -221,7 +221,7 @@ if __name__ == "__main__":
             # uncertainty = -1.0*torch.sum(preds*torch.log(preds + 1e-6), dim=1, keepdim=True) #(batch, 1, 112,112,80)
 
             preds = torch.zeros([weak_images.shape[0], 2, 112, 112, 80]).cuda()
-            preds = ema_avg_output
+            preds = (ema_avg_output + outputs) / 2.0
             preds = F.softmax(preds, dim=1)
             uncertainty = -1.0*torch.sum(preds*torch.log(preds + 1e-6), dim=1, keepdim=True) #(batch, 1, 112,112,80)
 
@@ -232,11 +232,17 @@ if __name__ == "__main__":
 
             #其实完全是双掩码，那么就不一定非得是交叉熵函数了吧？
             consistency_weight = get_current_consistency_weight(iter_num//150) #λ
-            ce_threshold = (0.72+0.28*ramps.sigmoid_rampdown(iter_num, max_iterations))*np.log(2)
-            ce_weight,ce_mask, consistency_dist = consistency_criterion(outputs, ema_avg_output,ce_threshold) #(batch, 2, 112,112,80)
+
+            # ce_threshold = (0.72+0.28*ramps.sigmoid_rampdown(iter_num, max_iterations))*np.log(2)
+            # teacher_softmax = F.softmax(ema_avg_output, dim=1)#(batch, 2, 112,112,80)
+            # ce_weight = teacher_softmax.max(1)[0] #计算每个样本的最大概率值，[batch,112,112,80]
+            # ce_mask = (ce_weight >= ce_threshold).unsqueeze(1)  # 在第 1 维增加一个维度 [batch,1,112,112,80]
+            consistency_dist = consistency_criterion(outputs, ema_avg_output) #(batch, 2, 112,112,80)
+            
             threshold = (0.75+0.25*ramps.sigmoid_rampup(iter_num, max_iterations))*np.log(2)
             uncertainty_mask = (uncertainty<threshold)
-            mask = torch.logical_and(ce_mask, uncertainty_mask).float()
+            #mask = torch.logical_and(ce_mask, uncertainty_mask).float()
+            mask=uncertainty_mask
             consistency_dist = torch.sum(mask*consistency_dist)/(2*torch.sum(mask)+1e-16)
             consistency_loss = consistency_weight * consistency_dist
             loss = 0.5*(loss_seg+loss_seg_dice) + consistency_loss
@@ -254,10 +260,10 @@ if __name__ == "__main__":
             writer.add_scalar('uncertainty/mean', uncertainty[0,0].mean(), iter_num)
             writer.add_scalar('uncertainty/max', uncertainty[0,0].max(), iter_num)
             writer.add_scalar('uncertainty/min', uncertainty[0,0].min(), iter_num)
-            writer.add_scalar('uncertainty/ce_weight_mean', ce_weight[0].mean(), iter_num)
+            #writer.add_scalar('uncertainty/ce_weight_mean', ce_weight[0].mean(), iter_num)
             writer.add_scalar('uncertainty/mask_per', torch.sum(mask)/mask.numel(), iter_num)
             writer.add_scalar('uncertainty/threshold', threshold, iter_num)
-            writer.add_scalar('uncertainty/ce_threshold', ce_threshold, iter_num)
+            #writer.add_scalar('uncertainty/ce_threshold', ce_threshold, iter_num)
             writer.add_scalar('lr', lr_, iter_num)
             writer.add_scalar('loss/loss', loss, iter_num)
             writer.add_scalar('loss/loss_seg', loss_seg, iter_num)
@@ -304,11 +310,11 @@ if __name__ == "__main__":
                 grid_image = make_grid(image, 5, normalize=True)
                 writer.add_image('train/uncertainty_mask', grid_image, iter_num)
 
-                mask3=torch.logical_not(ce_mask).float()
-                #print(f"ce_mask shape: {ce_mask.shape}")
-                image = mask3[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
-                grid_image = make_grid(image, 5, normalize=True)
-                writer.add_image('train/ce_mask', grid_image, iter_num)
+                # mask3=torch.logical_not(ce_mask).float()
+                # #print(f"ce_mask shape: {ce_mask.shape}")
+                # image = mask3[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                # grid_image = make_grid(image, 5, normalize=True)
+                # writer.add_image('train/ce_mask', grid_image, iter_num)
 
                 #####
                 image = weak_images[-1, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
@@ -326,8 +332,8 @@ if __name__ == "__main__":
                 writer.add_image('unlabel/Groundtruth_label', grid_image, iter_num)
 
             ## change lr
-            if iter_num % 3500 == 0:
-                lr_ = base_lr * 0.1 ** (iter_num // 3500)
+            if iter_num % 2500 == 0:
+                lr_ = base_lr * 0.1 ** (iter_num // 2500)
                 for param_group in optimizer.param_groups:
                     param_group['lr'] = lr_
             #每1000次保存一次模型
