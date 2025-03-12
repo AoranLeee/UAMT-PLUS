@@ -19,8 +19,8 @@ from torchvision.utils import make_grid
 
 from networks.vnet import VNet
 from dataloaders import utils
-from utils import ramps, losses
-from dataloaders.la_heart import LAHeart, RandomCrop, CenterCrop, RandomRotFlip, ToTensor, TwoStreamBatchSampler,ColorJitter3D,GaussianBlur3D
+from utils import ramps, losses,uncertainty_calculate
+from dataloaders.la_heart import LAHeart, RandomCrop, CenterCrop, RandomRotFlip, ToTensor, TwoStreamBatchSampler,ColorJitter3D,GaussianBlur3D,RandomNoise
 
 #修改想法：1）将MSE一致性损失函数更换为conf-CE一致性损失函数，2）不确定度评估使用EMA方式 3)增加辅助教师
 
@@ -28,7 +28,7 @@ parser = argparse.ArgumentParser()
 #训练数据路径
 parser.add_argument('--root_path', type=str, default='../data/2018LA_Seg_Training Set/', help='Name of Experiment')
 parser.add_argument('--exp', type=str,  default='UAMT', help='model_name')#模型保存路径
-parser.add_argument('--max_iterations', type=int,  default=5, help='maximum epoch number to train')#最大迭代次数
+parser.add_argument('--max_iterations', type=int,  default=6000, help='maximum epoch number to train')#最大迭代次数
 parser.add_argument('--batch_size', type=int, default=4, help='batch_size per gpu')#训练batch大小
 parser.add_argument('--labeled_bs', type=int, default=2, help='labeled_batch_size per gpu')#标记数据训练batch大小
 parser.add_argument('--base_lr', type=float,  default=0.01, help='learning rate')#学习率
@@ -41,6 +41,7 @@ parser.add_argument('--consistency_type', type=str,  default="mse", help='consis
 parser.add_argument('--consistency', type=float,  default=0.1, help='consistency')#损失函数权重λ
 parser.add_argument('--consistency_rampup', type=float,  default=40.0, help='consistency_rampup')#损失函数权重变化时间，用于改变λ
 parser.add_argument('--continue_train', type=str,  default="no", help='continue to train')
+parser.add_argument('--uncertainty_type', type=str,  default="entropy", help='uncertainty calculate function type')#不确定度评估方法
 args = parser.parse_args()
 
 train_data_path = args.root_path#训练数据路径
@@ -165,8 +166,17 @@ if __name__ == "__main__":
         consistency_criterion = losses.softmax_kl_loss
     elif args.consistency_type == 'ce':
         consistency_criterion = losses.softmax_ce_loss
+    elif args.consistency_type == 'uac':
+        consistency_criterion = losses.softmax_uac_loss
     else:
         assert False, args.consistency_type
+
+    if args.uncertainty_type == 'entropy':
+        uncertainty_evaluate = uncertainty_calculate.entropy_uncertainty
+    elif args.uncertainty_type == 'uac':
+        uncertainty_evaluate = uncertainty_calculate.uac_uncertainty
+    else:
+        assert False, args.uncertainty_type
 
     writer = SummaryWriter(snapshot_path+'/log')
     logging.info("{} itertations per epoch".format(len(trainloader)))
@@ -191,20 +201,12 @@ if __name__ == "__main__":
             strong_images= strong_images.cuda()
 
             noise = torch.clamp(torch.randn_like(strong_images) * 0.1, -0.2, 0.2)#生成高斯噪声
-            outputs = model(strong_images + noise) #学生模型输出
+            noise1 = torch.clamp(torch.randn_like(strong_images) * 0.2, -0.2, 0.2)#生成高斯噪声
+            outputs = model(strong_images + noise1) #学生模型输出
 
-            noise1 = torch.clamp(torch.randn_like(weak_images) * 0.1, -0.2, 0.2)#生成高斯噪声
-            noise2 = torch.clamp(torch.randn_like(weak_images) * 0.1, -0.2, 0.2)#生成高斯噪声
             with torch.no_grad():
-                ema_output = ema_model(weak_images + noise1) #教师模型输出
-                ema_aux_output = ema_aux_model(weak_images + noise2)
-            
-            # input_l, target_l, input_ul_str, predict_target_ul = self.cut_mix(input_l, target_l,
-            # input_ul_str,predict_target_ul)
-            # 添加一个zoom in/out
-
-            # 计算 ema_output 和 ema_aux_output 的均值
-            ema_avg_output = (ema_output + ema_aux_output) / 2.0
+                ema_output = ema_model(weak_images) #教师模型输出
+                ema_aux_output = ema_aux_model(weak_images + noise)
 
             #计算不确定度
             # T = 8
@@ -220,50 +222,57 @@ if __name__ == "__main__":
             # preds = torch.mean(preds, dim=0)  #(batch, 2, 112,112,80)
             # uncertainty = -1.0*torch.sum(preds*torch.log(preds + 1e-6), dim=1, keepdim=True) #(batch, 1, 112,112,80)
 
-            preds = torch.zeros([weak_images.shape[0], 2, 112, 112, 80]).cuda()
-            preds = (ema_avg_output + outputs) / 2.0
-            preds = F.softmax(preds, dim=1)
-            uncertainty = -1.0*torch.sum(preds*torch.log(preds + 1e-6), dim=1, keepdim=True) #(batch, 1, 112,112,80)
-
-            ## calculate the loss
+            # calculate the surpervised loss
             loss_seg = F.cross_entropy(outputs[:labeled_bs], weak_labels[:labeled_bs])
             outputs_soft = F.softmax(outputs, dim=1)
             loss_seg_dice = losses.dice_loss(outputs_soft[:labeled_bs, 1, :, :, :], weak_labels[:labeled_bs] == 1)
 
-            #其实完全是双掩码，那么就不一定非得是交叉熵函数了吧？
+            # calculate the consistency loss
+            if args.consistency_type == 'ce':#使用熵值作为不确定度
+                ema_avg_output = (ema_output + ema_aux_output) / 2.0
+                uncertainty = uncertainty_evaluate(ema_avg_output)
+                consistency_dist = consistency_criterion(ema_avg_output,outputs) #(batch, 2, 112,112,80)
+                threshold = (0.75+0.25*ramps.sigmoid_rampup(iter_num, max_iterations))*np.log(2)
+                mask = (uncertainty<threshold)
+                consistency_dist = torch.sum(mask*consistency_dist)/(2*torch.sum(mask)+1e-16)
+            elif args.consistency_type == 'uac':#使用uac方法评估不确定度
+                #教师不加干扰，辅助教师加弱干扰，学生加强干扰，计算一致性的时候用教师的sharpen和辅助教师做平均，然后和学生计算不确定度
+                #或者两个教师都不加干扰，增加一个弱处理的学生，两个教师取平均用来提高预测准确性
+                #第一种策略中使用辅助教师可能的优点：1.开销小，不用向后传播 2.ema参数比较平滑，结果更稳定
+                #T
+                T=0.1
+                # 数值稳定性：对概率进行裁剪，防止0或1导致NaN
+                p_clamped = torch.clamp(ema_output, min=1e-8, max=1.0 - 1e-8)
+                # 计算分子和分母的幂次项
+                inv_T = 1.0 / T
+                p_power = torch.pow(p_clamped, inv_T)
+                one_minus_p_power = torch.pow(1.0 - p_clamped, inv_T)
+                # 计算锐化后的概率
+                sharpened_ema_output = p_power / (p_power + one_minus_p_power + 1e-8)
+                uncertainty = uncertainty_evaluate(ema_output,[ema_aux_output,outputs])
+                consistency_dist,total_ce_term,total_ur_term = consistency_criterion([ema_aux_output,outputs], sharpened_ema_output, uncertainty)
+            else:
+                 assert False, args.uncertainty_type
+                
             consistency_weight = get_current_consistency_weight(iter_num//150) #λ
-
-            # ce_threshold = (0.72+0.28*ramps.sigmoid_rampdown(iter_num, max_iterations))*np.log(2)
-            # teacher_softmax = F.softmax(ema_avg_output, dim=1)#(batch, 2, 112,112,80)
-            # ce_weight = teacher_softmax.max(1)[0] #计算每个样本的最大概率值，[batch,112,112,80]
-            # ce_mask = (ce_weight >= ce_threshold).unsqueeze(1)  # 在第 1 维增加一个维度 [batch,1,112,112,80]
-            consistency_dist = consistency_criterion(outputs, ema_avg_output) #(batch, 2, 112,112,80)
-            
-            threshold = (0.75+0.25*ramps.sigmoid_rampup(iter_num, max_iterations))*np.log(2)
-            uncertainty_mask = (uncertainty<threshold)
-            #mask = torch.logical_and(ce_mask, uncertainty_mask).float()
-            mask=uncertainty_mask
-            consistency_dist = torch.sum(mask*consistency_dist)/(2*torch.sum(mask)+1e-16)
             consistency_loss = consistency_weight * consistency_dist
             loss = 0.5*(loss_seg+loss_seg_dice) + consistency_loss
 
             optimizer.zero_grad() #梯度清零
             loss.backward() #计算梯度
             optimizer.step() #更新参数
-            if(epoch_num % 2==0):
+            if(epoch_num % 2!=0 or epoch_num==0):
                 update_ema_variables(model, ema_model, args.ema_decay, iter_num)
             else: 
                 update_ema_variables(model, ema_aux_model, args.ema_decay, iter_num)
 
             iter_num = iter_num + 1
             #记录标量值到 TensorBoard
-            writer.add_scalar('uncertainty/mean', uncertainty[0,0].mean(), iter_num)
-            writer.add_scalar('uncertainty/max', uncertainty[0,0].max(), iter_num)
-            writer.add_scalar('uncertainty/min', uncertainty[0,0].min(), iter_num)
-            #writer.add_scalar('uncertainty/ce_weight_mean', ce_weight[0].mean(), iter_num)
-            writer.add_scalar('uncertainty/mask_per', torch.sum(mask)/mask.numel(), iter_num)
-            writer.add_scalar('uncertainty/threshold', threshold, iter_num)
-            #writer.add_scalar('uncertainty/ce_threshold', ce_threshold, iter_num)
+            writer.add_scalar('uncertainty/mean', uncertainty[0][0].mean(), iter_num)
+            writer.add_scalar('uncertainty/max', uncertainty[0][0].max(), iter_num)
+            writer.add_scalar('uncertainty/min', uncertainty[0][0].min(), iter_num)
+            #writer.add_scalar('uncertainty/mask_per', torch.sum(mask)/mask.numel(), iter_num)
+            #writer.add_scalar('uncertainty/threshold', threshold, iter_num)
             writer.add_scalar('lr', lr_, iter_num)
             writer.add_scalar('loss/loss', loss, iter_num)
             writer.add_scalar('loss/loss_seg', loss_seg, iter_num)
@@ -271,6 +280,8 @@ if __name__ == "__main__":
             writer.add_scalar('train/consistency_loss', consistency_loss, iter_num)
             writer.add_scalar('train/consistency_weight', consistency_weight, iter_num)
             writer.add_scalar('train/consistency_dist', consistency_dist, iter_num)
+            writer.add_scalar('train/total_ce_term', total_ce_term, iter_num)
+            writer.add_scalar('train/total_ur_term', total_ur_term, iter_num)
 
             logging.info('iteration %d : loss : %f cons_dist: %f, loss_weight: %f' %
                          (iter_num, loss.item(), consistency_dist.item(), consistency_weight))
@@ -293,30 +304,15 @@ if __name__ == "__main__":
                 grid_image = make_grid(utils.decode_seg_map_sequence(image.data.cpu().numpy()), 5, normalize=False)
                 writer.add_image('train/Groundtruth_label', grid_image, iter_num)
 
-                image = uncertainty[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                image = uncertainty[0][0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
                 grid_image = make_grid(image, 5, normalize=True)
                 writer.add_image('train/uncertainty', grid_image, iter_num)
 
-                #mask2 = (uncertainty > threshold).float()
-                mask2=torch.logical_not(mask.bool()).float()
-                #print(f"mask2 shape: {mask2.shape}")
-                image = mask2[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)#[4,1,112,112,80]
-                grid_image = make_grid(image, 5, normalize=True)
-                writer.add_image('train/mask', grid_image, iter_num)
-
-                mask4=torch.logical_not(uncertainty_mask).float()
-                #print(f"uncertainty_mask shape: {uncertainty_mask.shape}")
-                image = mask4[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
-                grid_image = make_grid(image, 5, normalize=True)
-                writer.add_image('train/uncertainty_mask', grid_image, iter_num)
-
-                # mask3=torch.logical_not(ce_mask).float()
-                # #print(f"ce_mask shape: {ce_mask.shape}")
-                # image = mask3[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
+                # mask2=torch.logical_not(mask.bool()).float()
+                # image = mask2[0, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)#[4,1,112,112,80]
                 # grid_image = make_grid(image, 5, normalize=True)
-                # writer.add_image('train/ce_mask', grid_image, iter_num)
+                # writer.add_image('train/mask', grid_image, iter_num)
 
-                #####
                 image = weak_images[-1, 0:1, :, :, 20:61:10].permute(3, 0, 1, 2).repeat(1, 3, 1, 1)
                 grid_image = make_grid(image, 5, normalize=True)
                 writer.add_image('unlabel/Image', grid_image, iter_num)
