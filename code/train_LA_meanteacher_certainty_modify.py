@@ -23,6 +23,7 @@ from utils import ramps, losses
 from dataloaders.la_heart import LAHeart, RandomCrop, CenterCrop, RandomRotFlip, ToTensor, TwoStreamBatchSampler
 
 #修改想法：1）将MSE一致性损失函数更换为conf-CE一致性损失函数，2）不确定度评估使用EMA方式
+#这个文件是不确定度评估使用EMA方式，最后没采用这种方式
 
 parser = argparse.ArgumentParser()
 #训练数据路径

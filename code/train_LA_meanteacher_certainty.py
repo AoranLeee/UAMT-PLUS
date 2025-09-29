@@ -37,10 +37,10 @@ parser.add_argument('--seed', type=int,  default=1337, help='random seed')#随�
 parser.add_argument('--gpu', type=str,  default='0', help='GPU to use')#gpu选择
 ### costs
 parser.add_argument('--ema_decay', type=float,  default=0.99, help='ema_decay')#EMA衰减率α
-parser.add_argument('--consistency_type', type=str,  default="mse", help='consistency_type')#损失函数类型
+parser.add_argument('--consistency_type', type=str,  default="mse", help='consistency_type')#损失函数类型,默认mse，有kl，uac，ce
 parser.add_argument('--consistency', type=float,  default=0.1, help='consistency')#损失函数权重λ
 parser.add_argument('--consistency_rampup', type=float,  default=40.0, help='consistency_rampup')#损失函数权重变化时间，用于改变λ
-parser.add_argument('--continue_train', type=str,  default="no", help='continue to train')
+parser.add_argument('--continue_train', type=str,  default="no", help='continue to train')#设置模型是否能中断之后继续训练
 parser.add_argument('--uncertainty_type', type=str,  default="entropy", help='uncertainty calculate function type')#不确定度评估方法
 args = parser.parse_args()
 
@@ -112,8 +112,8 @@ if __name__ == "__main__":
     optimizer = optim.SGD(model.parameters(), lr=base_lr, momentum=0.9, weight_decay=0.0001)
     iter_num = 0
 
-    checkpoint_file = os.path.join(snapshot_path, 'iter_6000.pth')
-    if args.continue_train == 'yes' and os.path.exists(checkpoint_file):
+    checkpoint_file = os.path.join(snapshot_path, 'iter_6000.pth') #如果选择中断后继续训练
+    if args.continue_train == 'yes' and os.path.exists(checkpoint_file):#决定使用哪个模型继续训练
         checkpoint = torch.load(checkpoint_file)
         model.load_state_dict(checkpoint['model_state_dict'])
         ema_model.load_state_dict(checkpoint['ema_model_state_dict'])
@@ -160,7 +160,7 @@ if __name__ == "__main__":
     ema_model.train()
     ema_aux_model.train()
     
-    if args.consistency_type == 'mse':
+    if args.consistency_type == 'mse': #选择一致性函数类型，具体请看utils下的losses.py
         consistency_criterion = losses.softmax_mse_loss
     elif args.consistency_type == 'kl':
         consistency_criterion = losses.softmax_kl_loss
@@ -171,7 +171,7 @@ if __name__ == "__main__":
     else:
         assert False, args.consistency_type
 
-    if args.uncertainty_type == 'entropy':
+    if args.uncertainty_type == 'entropy': #计算不确定函数，具体请看utils下的uncertainty_calculate.py
         uncertainty_evaluate = uncertainty_calculate.entropy_uncertainty
     elif args.uncertainty_type == 'uac':
         uncertainty_evaluate = uncertainty_calculate.uac_uncertainty
@@ -208,7 +208,7 @@ if __name__ == "__main__":
                 ema_output = ema_model(weak_images) #教师模型输出
                 ema_aux_output = ema_aux_model(weak_images + noise)
 
-            #计算不确定度
+            #计算不确定度,UAMT计算不确定度的源代码
             # T = 8
             # volume_batch_r = volume_batch.repeat(2, 1, 1, 1, 1)#将同一个 batch 中的数据复制多次以增加 batch size。
             # stride = volume_batch_r.shape[0] // 2
@@ -261,9 +261,9 @@ if __name__ == "__main__":
             optimizer.zero_grad() #梯度清零
             loss.backward() #计算梯度
             optimizer.step() #更新参数
-            if(epoch_num % 2!=0 or epoch_num==0):
+            if(epoch_num % 2!=0 or epoch_num==0): #奇数次更新教师模型
                 update_ema_variables(model, ema_model, args.ema_decay, iter_num)
-            else: 
+            else: #偶数次更新辅助教师模型
                 update_ema_variables(model, ema_aux_model, args.ema_decay, iter_num)
 
             iter_num = iter_num + 1
