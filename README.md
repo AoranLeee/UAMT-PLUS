@@ -24,7 +24,7 @@ This repository is based on PyTorch 0.4.1.
 2. Put the data in `data/2018LA_Seg_TrainingSet`.
    
 3. Train the model:
- 
+
    ```shell
    cd code
    python train_LA_meanteacher_certainty_unlabel.py --gpu 0
@@ -70,8 +70,3 @@ ACDC和Brats19是我找来的数据集，在这个实验中还没用上，都是
 
 依赖安装：
 配置文件可以使用freeze.yml或者requirements.txt
-
-注意：
-我github连在了code上了，而不是整个UAMT-PLUS上，我也不知道我当时脑子抽了为什么这么搞。所以很崩溃。
-如果你不需要之前的记录的话，可以删掉.git文件，然后在UAMT-PLUS文件夹下连git仓库
-code放在https://gitee.com/aoran-lee/uamtp.git下，可以随时自取（但是只包含code文件夹下的内容）
